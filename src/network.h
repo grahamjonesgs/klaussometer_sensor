@@ -4,7 +4,8 @@
 #include "globals.h"
 
 bool setupWifi();
-void mqttReconnect();
+// Attempts up to MQTT_RETRIES connects; returns false on failure (never restarts).
+bool mqttReconnect();
 void mqttSendFloat(const char* topic, float value);
 void debugMessage(const char* message, bool retain);
 

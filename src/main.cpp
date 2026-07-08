@@ -12,6 +12,7 @@ RTC_DATA_ATTR int      successCount     = 0;
 RTC_DATA_ATTR float    lastVolts        = 0.0f;
 RTC_DATA_ATTR uint8_t  rtcWifiChannel   = 0;        // ESP-NOW WiFi channel; 0 = not yet discovered
 RTC_DATA_ATTR uint32_t secondsSinceOta  = ESPNOW_OTA_INTERVAL_S; // force OTA check on first boot
+RTC_DATA_ATTR uint32_t rtcLastSleepS    = 0; // actual duration of the previous deep sleep
 
 BoardConfig boardConfig;
 char macAddress[18];
@@ -58,6 +59,11 @@ static bool          pmsPoweredOn   = true; // true on boot (sensor starts power
 // NTP settings (used only in loop)
 static const char* const ntpServer = "pool.ntp.org";
 
+// Mains boards: wait this long before retrying after a WiFi or MQTT
+// connection failure, instead of a full timeToSleep cycle. Keeps recovery
+// fast when this board boots before the router/broker after a power cut.
+static constexpr unsigned long CONNECT_RETRY_WAIT_MS = 15000UL;
+
 // ---------------------------------------------------------------------------
 
 void loadBoardConfig() {
@@ -103,6 +109,7 @@ void loadBoardConfig() {
 }
 
 void deepSleep(int sleepSeconds) {
+    rtcLastSleepS = (uint32_t)sleepSeconds; // used for OTA interval accounting
     esp_sleep_enable_timer_wakeup((uint64_t)sleepSeconds * MICROSECONDS_IN_SECOND);
     snprintf(debugBuf, sizeof(debugBuf), "Entering deep sleep for %d seconds...", sleepSeconds);
     debugMessage(debugBuf, false);
@@ -259,7 +266,9 @@ void loop() {
         // Connect to WiFi when channel is unknown (first ever boot) or it is
         // time for an OTA check. Both cases read the current channel from the
         // AP association and cache it in RTC memory so subsequent boots skip WiFi.
-        secondsSinceOta += (uint32_t)boardConfig.timeToSleep;
+        // Accumulate the previous sleep's real duration (a failed read/send
+        // sleeps ESPNOW_RETRY_SLEEP_S, not timeToSleep).
+        secondsSinceOta += rtcLastSleepS;
         bool otaDue    = (secondsSinceOta >= ESPNOW_OTA_INTERVAL_S);
         bool needsWifi = (rtcWifiChannel == 0) || otaDue;
         if (needsWifi) {
@@ -279,11 +288,17 @@ void loop() {
 
         bool espNowOk = true; // not a failure if channel not yet known (first boot)
         if (rtcWifiChannel > 0) {
-            espNowOk = espNowSend(payload, rtcWifiChannel);
+            uint8_t channel = rtcWifiChannel;
+            espNowOk = espNowSend(payload, channel);
+            if (espNowOk && channel != rtcWifiChannel) {
+                // Gateway was found by the channel scan — cache the new channel
+                rtcWifiChannel = channel;
+                Serial.printf("ESP-NOW: channel re-cached: %u\n", channel);
+            }
             if (!espNowOk) {
-                // All retries failed — the gateway may have moved to a different
-                // WiFi channel (router reboot, DFS, etc.). Clear the cached channel
-                // so the next boot reconnects to WiFi and rediscovers it.
+                // Cached channel and full channel scan both failed — the gateway
+                // is down or out of range. Clear the cached channel so the next
+                // boot reconnects to WiFi and rediscovers it.
                 rtcWifiChannel = 0;
                 Serial.println("ESP-NOW: send failed — attempting WiFi/MQTT fallback");
                 // espNowSend() uses esp_wifi_set_channel() which corrupts the TCP stack;
@@ -297,8 +312,7 @@ void loop() {
                         Serial.printf("ESP-NOW: WiFi channel re-cached: %u\n", ch);
                     }
                     mqttClient.stop(); // close any stale socket before opening a fresh one
-                    mqttReconnect();
-                    if (mqttClient.connected()) {
+                    if (mqttReconnect()) {
                         if (!isnan(payload.temperature))
                             mqttSendFloat(temperatureTopic, payload.temperature);
                         if (!isnan(payload.humidity))
@@ -355,8 +369,10 @@ void loop() {
         if (boardConfig.isBatteryPowered) {
             deepSleep(boardConfig.timeToSleep);
         } else {
-            debugMessage("Failed to connect to WiFi, waiting for next cycle...", false);
-            lastReadingTime = millis();
+            debugMessage("Failed to connect to WiFi, retrying shortly...", false);
+            // Retry sooner than a full cycle — after a power cut this board
+            // typically boots before the router/AP has finished coming up.
+            lastReadingTime = millis() - (boardConfig.timeToSleep * 1000UL) + CONNECT_RETRY_WAIT_MS;
             return;
         }
     }
@@ -370,20 +386,30 @@ void loop() {
         lastOtaCheckMs = millis();
     }
 
-    if (!mqttClient.connected()) {
-        mqttReconnect();
-        // Re-subscribe after every (re)connect — subscriptions are lost on disconnect
-        if (boardConfig.sensors & SENSOR_IR_AC) {
-            mqttClient.subscribe(acCommandTopic);
-        }
-    }
-
-    // ESP-NOW gateway: initialise once after MQTT is up
+    // ESP-NOW gateway: initialise once WiFi is up — deliberately before the
+    // MQTT connect so packets arriving while the broker is still unreachable
+    // (e.g. both rebooting after a power cut) are queued rather than lost.
     if (boardConfig.isEspNowGateway) {
         static bool espNowReady = false;
         if (!espNowReady) {
-            initEspNowGateway();
-            espNowReady = true;
+            espNowReady = initEspNowGateway();
+        }
+    }
+
+    if (!mqttClient.connected()) {
+        if (!mqttReconnect()) {
+            if (boardConfig.isBatteryPowered) {
+                deepSleep(boardConfig.timeToSleep);
+            }
+            debugMessage("MQTT broker unreachable, retrying shortly...", false);
+            // Retry sooner than a full cycle; queued ESP-NOW packets are held
+            // by handleEspNowReceived() until the broker connection returns.
+            lastReadingTime = millis() - (boardConfig.timeToSleep * 1000UL) + CONNECT_RETRY_WAIT_MS;
+            return;
+        }
+        // Re-subscribe after every (re)connect — subscriptions are lost on disconnect
+        if (boardConfig.sensors & SENSOR_IR_AC) {
+            mqttClient.subscribe(acCommandTopic);
         }
     }
 

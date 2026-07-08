@@ -39,7 +39,9 @@ SensorData readDhtSensor() {
                       DHT_RETRIES, boardConfig.dhtDataPin);
     }
 
-    if (boardConfig.isBatteryPowered) {
+    // Power the DHT down between wakes — only when it is fed from a GPIO
+    // (dhtPowerPin 0 means the 3.3V rail; GPIO0 is a strapping pin)
+    if (boardConfig.isBatteryPowered && boardConfig.dhtPowerPin > 0) {
         digitalWrite(boardConfig.dhtPowerPin, LOW);
     }
 

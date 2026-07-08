@@ -10,19 +10,39 @@
 
 // ── Gateway receiver ──────────────────────────────────────────────────────
 
-static volatile bool espNowDataReady = false;
-static EspNowPayload espNowRxBuf     = {};
+// Received packets are queued by the ESP-NOW callback (WiFi task) and drained
+// by handleEspNowReceived() on the main task. A queue (rather than a single
+// buffer) prevents packet loss when several battery nodes transmit within one
+// loop iteration, or while the loop is blocked in a slow sensor read. Packets
+// also stay queued while MQTT is down and are forwarded once the broker
+// connection returns — the sender's MAC-level ACK does not guarantee MQTT
+// delivery, so buffering here closes part of that gap.
+static constexpr int ESPNOW_RX_QUEUE_LEN = 8;
+static EspNowPayload    rxQueue[ESPNOW_RX_QUEUE_LEN];
+static volatile uint8_t rxHead    = 0; // written by the receive callback
+static volatile uint8_t rxTail    = 0; // written by the main loop
+static volatile uint32_t rxDropped = 0;
+static portMUX_TYPE     rxMux     = portMUX_INITIALIZER_UNLOCKED;
 
-// Watchdog + re-init state. Both are touched from the main loop only, except
-// reinitRequested which is set from the WiFi event callback (different task).
-static uint32_t lastRxMs         = 0;
-static volatile bool reinitRequested = false;
+// Watchdog + re-init state. lastRxMs is stamped by the receive callback
+// (aligned 32-bit write — atomic on ESP32); reinitRequested is set from the
+// WiFi event callback. Both are consumed on the main task.
+static volatile uint32_t lastRxMs        = 0;
+static volatile bool     reinitRequested = false;
 
-// Runs in the WiFi task context — keep it short; just copy and set flag.
+// Runs in the WiFi task context — keep it short; just copy and advance head.
 static void onDataReceived(const uint8_t* mac, const uint8_t* data, int len) {
     if ((size_t)len != sizeof(EspNowPayload)) return;
-    memcpy((void*)&espNowRxBuf, data, sizeof(EspNowPayload));
-    espNowDataReady = true;
+    portENTER_CRITICAL(&rxMux);
+    uint8_t next = (uint8_t)((rxHead + 1) % ESPNOW_RX_QUEUE_LEN);
+    if (next == rxTail) {
+        rxDropped++; // queue full — drop this packet, report from main loop
+    } else {
+        memcpy(&rxQueue[rxHead], data, sizeof(EspNowPayload));
+        rxHead = next;
+    }
+    portEXIT_CRITICAL(&rxMux);
+    lastRxMs = millis(); // RX callback is alive — feed the watchdog
 }
 
 // Tear down and bring the ESP-NOW receiver back up. Called after WiFi events
@@ -30,12 +50,12 @@ static void onDataReceived(const uint8_t* mac, const uint8_t* data, int len) {
 // Runs on the main task so it is safe to call esp_now_deinit/init here.
 static void reinitEspNowReceiver() {
     esp_now_deinit();
+    lastRxMs = millis(); // pace watchdog retries even if the init below fails
     if (esp_now_init() != ESP_OK) {
         Serial.println("ESP-NOW: gateway re-init failed");
         return;
     }
     esp_now_register_recv_cb(onDataReceived);
-    lastRxMs = millis();
     Serial.printf("ESP-NOW: gateway receiver re-initialised (channel %u)\n",
                   (unsigned)WiFi.channel());
 }
@@ -53,16 +73,17 @@ static void onWifiEvent(WiFiEvent_t event) {
     }
 }
 
-void initEspNowGateway() {
+bool initEspNowGateway() {
     // WiFi must already be in WIFI_STA mode (done by setupWifi)
     if (esp_now_init() != ESP_OK) {
         Serial.println("ESP-NOW: gateway init failed");
-        return;
+        return false; // caller retries next cycle
     }
     esp_now_register_recv_cb(onDataReceived);
     WiFi.onEvent(onWifiEvent);
     lastRxMs = millis();
     Serial.println("ESP-NOW: gateway ready");
+    return true;
 }
 
 // Call regularly from loop(). Handles deferred re-init requests from the WiFi
@@ -84,13 +105,8 @@ void espNowGatewayTick() {
     }
 }
 
-void handleEspNowReceived() {
-    if (!espNowDataReady) return;
-
-    EspNowPayload pkt;
-    memcpy(&pkt, (const void*)&espNowRxBuf, sizeof(EspNowPayload));
-    espNowDataReady = false;
-    lastRxMs = millis(); // stamp for the RX watchdog
+// Forward one dequeued packet to MQTT.
+static void publishEspNowPacket(EspNowPayload& pkt) {
     pkt.roomName[sizeof(pkt.roomName) - 1] = '\0'; // guard against missing terminator
 
     char topic[TOPIC_BUF_LEN];
@@ -113,7 +129,9 @@ void handleEspNowReceived() {
     // the packet was received by the gateway.
     char tsBuf[32];
     time_t now = time(nullptr);
-    if (now != (time_t)0) {
+    // Before the first NTP sync time() returns seconds since boot, not a real
+    // date — treat anything before ~2020 as "no valid time yet".
+    if (now > (time_t)1577836800) { // 2020-01-01 00:00:00 UTC
         struct tm timeinfo;
         localtime_r(&now, &timeinfo);
         strftime(tsBuf, sizeof(tsBuf), "%d/%m/%y %H:%M:%S", &timeinfo);
@@ -138,6 +156,33 @@ void handleEspNowReceived() {
     mqttClient.endMessage();
 }
 
+void handleEspNowReceived() {
+    // Hold queued packets while MQTT is down; they are forwarded on reconnect.
+    if (!mqttClient.connected()) return;
+
+    static uint32_t reportedDrops = 0;
+    if (rxDropped != reportedDrops) {
+        snprintf(debugBuf, sizeof(debugBuf), "ESP-NOW: RX queue overflow — %u packet(s) dropped",
+                 (unsigned)(rxDropped - reportedDrops));
+        debugMessage(debugBuf, false);
+        reportedDrops = rxDropped;
+    }
+
+    while (true) {
+        EspNowPayload pkt;
+        portENTER_CRITICAL(&rxMux);
+        bool hasPkt = (rxHead != rxTail);
+        if (hasPkt) {
+            memcpy(&pkt, &rxQueue[rxTail], sizeof(EspNowPayload));
+            rxTail = (uint8_t)((rxTail + 1) % ESPNOW_RX_QUEUE_LEN);
+        }
+        portEXIT_CRITICAL(&rxMux);
+        if (!hasPkt) return;
+
+        publishEspNowPacket(pkt);
+    }
+}
+
 // ── Battery node sender ───────────────────────────────────────────────────
 
 static volatile bool espNowSendDone = false;
@@ -148,13 +193,40 @@ static void onDataSent(const uint8_t* mac, esp_now_send_status_t status) {
     espNowSendDone = true;
 }
 
-bool espNowSend(const EspNowPayload& payload, uint8_t channel) {
+// Channel-scan tuning (internal — not board-config tunables). An ESP-NOW
+// MAC-level ACK normally arrives within ~10 ms, so a short per-channel
+// timeout keeps a full 13-channel scan under ~2 s.
+static constexpr uint8_t  ESPNOW_MAX_CHANNEL     = 13;
+static constexpr uint32_t ESPNOW_SCAN_TIMEOUT_MS = 150;
+
+// One transmission burst on a single channel; returns true on MAC-level ACK.
+static bool trySendOnChannel(const EspNowPayload& payload, uint8_t channel,
+                             int attempts, uint32_t timeoutMs) {
+    esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+
+    for (int attempt = 1; attempt <= attempts; attempt++) {
+        espNowSendDone = false;
+        espNowSendOk   = false;
+        if (esp_now_send(ESPNOW_GATEWAY_MAC, (const uint8_t*)&payload, sizeof(payload)) != ESP_OK) {
+            // Queueing failed — no callback will fire, skip the ACK wait
+            Serial.printf("ESP-NOW: esp_now_send error (ch %u, attempt %d)\n", channel, attempt);
+        } else {
+            // Block until ACK or timeout
+            uint32_t deadline = millis() + timeoutMs;
+            while (!espNowSendDone && (long)(millis() - deadline) < 0) {
+                delay(1);
+            }
+        }
+        if (espNowSendOk) return true;
+        if (attempt < attempts) delay(200); // brief pause before retry
+    }
+    return false;
+}
+
+bool espNowSend(const EspNowPayload& payload, uint8_t& channel) {
     WiFi.mode(WIFI_STA);
     WiFi.disconnect();
     delay(100);
-
-    // Set the channel to match the gateway's WiFi connection
-    esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
 
     if (esp_now_init() != ESP_OK) {
         Serial.println("ESP-NOW: sender init failed");
@@ -164,29 +236,29 @@ bool espNowSend(const EspNowPayload& payload, uint8_t channel) {
 
     esp_now_peer_info_t peer = {};
     memcpy(peer.peer_addr, ESPNOW_GATEWAY_MAC, 6);
-    peer.channel = channel;
+    peer.channel = 0; // 0 = follow the current radio channel (lets the scan below retune)
     peer.encrypt = false;
     esp_now_add_peer(&peer);
 
-    for (int attempt = 1; attempt <= 3; attempt++) {
-        espNowSendDone = false;
-        espNowSendOk   = false;
-        esp_now_send(ESPNOW_GATEWAY_MAC, (const uint8_t*)&payload, sizeof(payload));
-
-        // Block until ACK or timeout
-        uint32_t deadline = millis() + ESPNOW_SEND_TIMEOUT_MS;
-        while (!espNowSendDone && (long)(millis() - deadline) < 0) {
-            delay(1);
+    bool ok = trySendOnChannel(payload, channel, 3, ESPNOW_SEND_TIMEOUT_MS);
+    if (ok) {
+        Serial.printf("ESP-NOW: send OK (channel %u)\n", channel);
+    } else {
+        // The gateway may have moved channel (router reboot, DFS, or in mesh
+        // networks the sensor may associate with a node on a different channel
+        // than the gateway). A quick all-channel scan costs ~2 s at most —
+        // far cheaper than the WiFi+MQTT fallback.
+        Serial.printf("ESP-NOW: no ACK on cached channel %u — scanning all channels\n", channel);
+        for (uint8_t ch = 1; ch <= ESPNOW_MAX_CHANNEL && !ok; ch++) {
+            if (ch == channel) continue;
+            if (trySendOnChannel(payload, ch, 1, ESPNOW_SCAN_TIMEOUT_MS)) {
+                Serial.printf("ESP-NOW: gateway found on channel %u\n", ch);
+                channel = ch; // caller re-caches in RTC memory
+                ok = true;
+            }
         }
-
-        if (espNowSendOk) {
-            Serial.printf("ESP-NOW: send OK (attempt %d)\n", attempt);
-            break;
-        }
-        Serial.printf("ESP-NOW: send failed (attempt %d)\n", attempt);
-        if (attempt < 3) delay(200); // brief pause before retry
     }
 
     esp_now_deinit();
-    return espNowSendOk;
+    return ok;
 }

@@ -2,30 +2,33 @@
 #include "ota.h"
 #include <WiFi.h>
 
+// Per-attempt association timeout. Polled every WIFI_POLL_MS so the common
+// case proceeds as soon as the link is up (saves battery), while a slow
+// router boot after a power cut still gets a full window per attempt.
+static constexpr uint32_t WIFI_ATTEMPT_TIMEOUT_MS = 5000;
+static constexpr uint32_t WIFI_POLL_MS            = 250;
+
 bool setupWifi() {
     bool wasConnected = (WiFi.status() == WL_CONNECTED);
-    int counter = 1;
-    while (WiFi.status() != WL_CONNECTED) {
+    if (!wasConnected) {
         debugMessage("WiFi is not OK, reconnecting", false);
-        if (counter > WIFI_RETRIES) {
+        WiFi.mode(WIFI_STA);
+        WiFi.enableSTA(true);
+        for (int attempt = 1; attempt <= WIFI_RETRIES && WiFi.status() != WL_CONNECTED; attempt++) {
+            snprintf(debugBuf, sizeof(debugBuf), "Attempt %d to connect to WiFi...", attempt);
+            debugMessage(debugBuf, false);
+            WiFi.disconnect();
+            WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+            uint32_t deadline = millis() + WIFI_ATTEMPT_TIMEOUT_MS;
+            while (WiFi.status() != WL_CONNECTED && (long)(millis() - deadline) < 0) {
+                delay(WIFI_POLL_MS);
+            }
+        }
+        if (WiFi.status() != WL_CONNECTED) {
             snprintf(debugBuf, sizeof(debugBuf), "WiFi connection failed after %d retries.", WIFI_RETRIES);
             debugMessage(debugBuf, false);
             return false;
         }
-        WiFi.disconnect();
-        WiFi.mode(WIFI_STA);
-        WiFi.enableSTA(true);
-        WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-        snprintf(debugBuf, sizeof(debugBuf), "Attempt %d to connect to WiFi...", counter);
-        debugMessage(debugBuf, false);
-        delay(1000);
-        counter++;
-        if (WiFi.status() != WL_CONNECTED) {
-            delay(3000);
-        }
-    }
-
-    if (!wasConnected) {
         Serial.print("WiFi connected. IP: ");
         Serial.println(WiFi.localIP());
     }
@@ -40,23 +43,26 @@ bool setupWifi() {
     return true;
 }
 
-void mqttReconnect() {
-    int counter = 1;
-    while (!mqttClient.connected()) {
-        if (counter > MQTT_RETRIES) {
-            snprintf(debugBuf, sizeof(debugBuf), "[Error] MQTT connection failed after %d retries.", MQTT_RETRIES);
-            debugMessage(debugBuf, false);
-            ESP.restart();
-        }
+// Returns false after MQTT_RETRIES failed attempts instead of restarting:
+// a restart loop during a broker outage would drain battery boards flat and
+// would keep a gateway from queueing ESP-NOW packets. Callers decide how to
+// back off (deep sleep on battery, retry next cycle on mains).
+bool mqttReconnect() {
+    for (int attempt = 1; attempt <= MQTT_RETRIES && !mqttClient.connected(); attempt++) {
         debugMessage("Connecting to MQTT broker...", false);
         if (mqttClient.connect(MQTT_SERVER, MQTT_PORT)) {
             debugMessage("MQTT link OK", false);
-        } else {
-            debugMessage("[Error] MQTT not connected", false);
-            delay(3000);
+            return true;
         }
-        counter++;
+        debugMessage("[Error] MQTT not connected", false);
+        if (attempt < MQTT_RETRIES) delay(3000);
     }
+    if (!mqttClient.connected()) {
+        snprintf(debugBuf, sizeof(debugBuf), "[Error] MQTT connection failed after %d retries.", MQTT_RETRIES);
+        debugMessage(debugBuf, false);
+        return false;
+    }
+    return true;
 }
 
 void mqttSendFloat(const char* topic, float value) {
