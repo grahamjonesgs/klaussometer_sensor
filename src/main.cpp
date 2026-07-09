@@ -289,27 +289,44 @@ void loop() {
         bool espNowOk = true; // not a failure if channel not yet known (first boot)
         if (rtcWifiChannel > 0) {
             uint8_t channel = rtcWifiChannel;
-            espNowOk = espNowSend(payload, channel);
-            if (espNowOk && channel != rtcWifiChannel) {
+            EspNowSendResult sendResult = espNowSend(payload, channel);
+            // ESPNOW_SEND_OK_QUEUED counts as delivered: the gateway holds the
+            // packet and forwards it as soon as its broker connection returns.
+            espNowOk = (sendResult == ESPNOW_SEND_OK || sendResult == ESPNOW_SEND_OK_QUEUED);
+            if (channel != rtcWifiChannel) {
                 // Gateway was found by the channel scan — cache the new channel
                 rtcWifiChannel = channel;
                 Serial.printf("ESP-NOW: channel re-cached: %u\n", channel);
             }
             if (!espNowOk) {
-                // Cached channel and full channel scan both failed — the gateway
-                // is down or out of range. Clear the cached channel so the next
-                // boot reconnects to WiFi and rediscovers it.
-                rtcWifiChannel = 0;
-                Serial.println("ESP-NOW: send failed — attempting WiFi/MQTT fallback");
+                if (sendResult == ESPNOW_SEND_FAIL) {
+                    // No radio ACK on any channel — the gateway is down or out
+                    // of range. Clear the cached channel so the next boot
+                    // reconnects to WiFi and rediscovers it.
+                    rtcWifiChannel = 0;
+                    Serial.println("ESP-NOW: send failed — attempting WiFi/MQTT fallback");
+                } else {
+                    // Radio reached the gateway but its firmware did not confirm
+                    // delivery (queue full, wedged receiver, or pre-ACK firmware).
+                    // The channel is proven correct — keep it cached and deliver
+                    // this reading via WiFi instead.
+                    Serial.printf("ESP-NOW: gateway did not confirm delivery (result %d) — WiFi/MQTT fallback\n",
+                                  (int)sendResult);
+                }
                 // espNowSend() uses esp_wifi_set_channel() which corrupts the TCP stack;
                 // a full radio reset is needed before regular WiFi/MQTT will work reliably.
                 WiFi.mode(WIFI_OFF);
                 delay(500);
                 if (setupWifi()) {
-                    uint8_t ch = (uint8_t)WiFi.channel();
-                    if (ch > 0) {
-                        rtcWifiChannel = ch;
-                        Serial.printf("ESP-NOW: WiFi channel re-cached: %u\n", ch);
+                    if (sendResult == ESPNOW_SEND_FAIL) {
+                        // Only re-learn the channel from our own association when
+                        // it is actually unknown; a confirmed-good ESP-NOW channel
+                        // beats the AP channel (they can differ on mesh networks).
+                        uint8_t ch = (uint8_t)WiFi.channel();
+                        if (ch > 0) {
+                            rtcWifiChannel = ch;
+                            Serial.printf("ESP-NOW: WiFi channel re-cached: %u\n", ch);
+                        }
                     }
                     mqttClient.stop(); // close any stale socket before opening a fresh one
                     if (mqttReconnect()) {
